@@ -1,15 +1,20 @@
 # NInfer — `v100-16g` fork
 
-> Up to 219 decode tok/s from Qwen 3.8 27B on a single V100. With software NVFP4 on Volta.
+> Up to 233 decode tok/s across eight concurrent lanes from Qwen 3.8 27B on a single V100 — and a
+> 262K-token context held in 24K tokens of device KV. With software NVFP4 on Volta.
 
 **Upstream:** [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) — NInfer, a from-scratch
 C++/CUDA inference engine optimized for selected Qwen checkpoints on NVIDIA Tesla V100.
 **This fork:** [CollapseNav/ninfer-v100-16g](https://github.com/CollapseNav/ninfer-v100-16g), branch
-`v100-16g` — 157 commits on top of upstream, aimed at running larger models and longer contexts on a
-single **V100-SXM2-16GB**.
+`v100-16g` — 175 commits on top of upstream, aimed at running larger models and longer contexts on a
+single **V100-SXM2-16GB**: 2-bit mixed GGUF weights, **KVMem**, and up to eight concurrent lanes.
 
 Text, image, and video input through a local CLI or OpenAI-/Anthropic-compatible HTTP APIs. The
-runtime is intentionally narrow: one GPU, one resident model, 1–8 active requests.
+runtime stays deliberately narrow — one GPU, one resident model, 1–8 active requests — but a request
+no longer has to fit the device KV pool: **KVMem** keeps a resident window on the card, demotes the
+rest to pinned host memory, and picks which pages stay by relevance to the current query. That is
+what puts 262,144 tokens of context in 24,576 tokens of device pool, and every lane gets its own
+budgeted share of that pool instead of fighting the others for it.
 
 ---
 
@@ -36,7 +41,8 @@ Two things follow from that table:
 - **KVMem is an extension, not a replacement.** Upstream already tiers KV between the Device and a
   pinned Host arena (see [Resource-aware long-context reuse](#resource-aware-long-context-reuse-upstreamkvmem-extends-it)).
   KVMem adds the ability to size the *device* pool below the logical context, plus relevance-aware
-  retention and cross-owner reclaim on top of that tiering.
+  retention, cross-owner reclaim, and per-lane budgets so several lanes can share one undersized pool
+  on top of that tiering. Unset `NINFER_KV_WINDOW` and the dense path is unchanged.
 - **Upstream performance tables do not transfer to this fork's artifacts.** The NVFP4 and
   groupwise-int figures below are 32GB-card results; Volta has no NVFP4 route, the 16GB artifacts use
   2-bit ternary or mixed GGUF weights, and this decode is issue/latency-bound rather than HBM-bound.
@@ -252,6 +258,25 @@ cached repeat restored its checkpoint in 1 s. Single-lane profiles are unchanged
 at 574 tok/s prefill / 62 tok/s decode. CUDA graphs stay enabled; the per-lane mask matrix is
 allocated at construction so a captured decode graph bakes a stable pointer, not the nullptr it
 would have captured from a lazily allocated mask (that nullptr is what mixed two prompts' K/V).
+
+Scaling out to eight lanes — `swift15`, `NINFER_KV_WINDOW=1024`, MTP draft 3, `--no-cuda-graph`
+(above four lanes the runtime needs `--device-state-slots 0` to keep MTP inside the graphs, which
+halves real concurrency, or the graphs off):
+
+| lanes | aggregate decode |
+|---:|---:|
+| 1 | 100.6 tok/s |
+| 2 | 116.1 tok/s |
+| 4 | 143.8 tok/s |
+| 6 | 153.6 tok/s |
+| **8** | **173.9 tok/s** |
+| **8** | **233.4 tok/s** (1024-token outputs, acceptance 95.7%) |
+
+All rows but the last use 256-token outputs. The last two rows are the same configuration: a
+longer answer amortises the per-step launch and weight-stream cost, so the aggregate rate rises
+with output length. Eight lanes cost 5.8 ms per token in aggregate against 9.9 ms at one lane —
+1.7× per token — while the per-lane rate falls from ~101 to ~22 tok/s, because a decode step reads
+the weights once no matter how many lanes it serves but the per-column work grows with the batch.
 
 ### Medium context under concurrency: raise the prefill chunk *(this fork)*
 
