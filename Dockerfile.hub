@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1
+# NInfer V100 runtime image (Docker Hub).
+#
+# Two things are deliberately NOT pulled in:
+#  - the nvidia/cuda:*-runtime base (2 GB) — the binary needs exactly four CUDA .so files
+#    (cublas 116MB, cublasLt 752MB, cudart 0.7MB, OpenCL 30KB), staged in cuda/ next to this file;
+#  - a hand-assembled ffmpeg closure — Ubuntu's own libavformat60/libavcodec60 packages satisfy
+#    the same sonames the binary links, and apt pulls their transitive deps (libwebp, librsvg,
+#    glib, …) correctly. Hand-copying those closed a 49-library hole the hard way.
+# libcuda.so.1 is never baked in: --gpus all (container toolkit) or a bind-mounted driver
+# provides it from the host at run time.
+#
+# Build context is a staging directory holding the two inputs:
+#   ninfer-serve   the server binary
+#   cuda/          libcublas.so.12, libcublasLt.so.12, libcudart.so.12, libOpenCL.so.1 (+ real files)
+#     docker build -f Dockerfile.hub -t <hubuser>/ninfer-v100:v0.2.0 <staging dir>
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+        ca-certificates \
+        libavcodec60 \
+        libavformat60 \
+        libavutil58 \
+        libcurl4t64 \
+        libswresample4 \
+        libswscale7 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY cuda/ /opt/ninfer/cuda/
+COPY --chmod=0755 ninfer-serve /usr/local/bin/ninfer-serve
+
+ENV LD_LIBRARY_PATH=/opt/ninfer/cuda
+WORKDIR /models
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+# The model file is the first argument, so pass a path inside the container on run:
+#   docker run --gpus all -p 8080:8080 -v $PWD/models:/models ninfer-v100:latest \
+#     /models/swift15_iq2xs_mtp.ninfer --host 0.0.0.0 --cors ...
+ENTRYPOINT ["/usr/local/bin/ninfer-serve"]
+CMD ["--help"]

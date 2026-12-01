@@ -465,6 +465,47 @@ and DFlash2 for Qwen3.8-27B.
 
 ## Docker
 
+### Prebuilt image *(this fork)*
+
+`v0.2.0` is published, so you can skip the build:
+
+```bash
+docker pull collapsenav/ninfer-v100:v0.2.0
+```
+
+The image carries the binary, `libcublas`/`libcublasLt`/`libcudart` and the ffmpeg runtime; it
+does **not** carry `libcuda.so.1`, which must come from the host. With the NVIDIA Container
+Toolkit:
+
+```bash
+docker run --rm --gpus all --publish 8080:8080 \
+  --volume /path/to/models:/models:ro \
+  collapsenav/ninfer-v100:v0.2.0 \
+  /models/swift15_iq2xs_mtp.ninfer --host 0.0.0.0 \
+  --max-context 24576 --kv-capacity 24576 --kv-dtype int8 \
+  --prefill-chunk 2048 --max-concurrency 4 --device-state-slots 2 \
+  --spec mtp --draft-tokens 3
+```
+
+Without the toolkit (rootless docker, or a host where the CDI device request does not resolve),
+pass the devices and the driver library directly:
+
+```bash
+docker run --rm \
+  --device /dev/nvidia0 --device /dev/nvidiactl --device /dev/nvidia-uvm \
+  --volume /usr/lib/x86_64-linux-gnu/libcuda.so.1:/opt/ninfer/cuda/libcuda.so.1:ro \
+  --volume /path/to/models:/models:ro --publish 8080:8080 \
+  collapsenav/ninfer-v100:v0.2.0 \
+  /models/swift15_iq2xs_mtp.ninfer --host 0.0.0.0 --max-context 8192 --kv-capacity 8192 \
+  --kv-dtype int8 --prefill-chunk 512 --max-concurrency 1 --spec mtp --draft-tokens 3
+```
+
+That container was measured at 74 tok/s decode for a single request on a V100-SXM2-16GB.
+`ninfer-serve --help` is the entrypoint default, and the CPU build needs `GLIBC_2.38` /
+`GLIBCXX_3.4.32` at worst, which is why the base is `ubuntu:24.04`.
+
+### Build it yourself
+
 Build the runtime image on a host with the NVIDIA Container Toolkit:
 
 ```bash
@@ -495,7 +536,9 @@ docker run --rm \
 ```
 
 This fork also ships `Dockerfile.run` (a slim runtime image built from `build-sm70/apps`),
-`Dockerfile.sm70`, and `Dockerfile.env`.
+`Dockerfile.sm70`, `Dockerfile.env`, and `Dockerfile.hub` — the recipe behind the published
+`collapsenav/ninfer-v100` image, built from a staging context holding `ninfer-serve` and the four
+CUDA `.so` files, so it never pulls the 2 GB CUDA base image.
 
 ## Capabilities and limits
 
